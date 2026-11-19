@@ -44,3 +44,11 @@ example
 
 .claude/
 .vscode/
+# Environment & rahasia (JANGAN pernah di-commit). Template .env.example boleh.
+.env
+.env.*
+!.env.example
+
+# File lokal Supabase CLI
+supabase/.temp/
+supabase/.branches/
