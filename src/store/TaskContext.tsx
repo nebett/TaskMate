@@ -1,15 +1,15 @@
-import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useContext, useEffect, useState } from 'react';
 import { Platform } from 'react-native';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { NewTask, Priority, Task } from '../types';
+import { GUEST, Owner, ownerId, taskStorage } from './storage';
+import { createRescheduler } from './reminders';
+import { createTaskEngine } from './taskEngine';
 import { addDays, daysBetween } from '../utils/date';
 import { getNotifications } from '../utils/notify';
 import { useToast } from '../components/Toast';
 
-const KEY = 'taskmate.tasks.v1';
-
 /** Jadwalkan local notification: H-1 jam 08:00. Jika sudah lewat & soon=true -> muncul 5 detik lagi (untuk demo). */
-async function schedule(t: Task, soon: boolean): Promise<string | undefined> {
+async function schedule(t: Task, soon: boolean, ownerTag: string): Promise<string | undefined> {
   try {
     const Notifications = getNotifications();
     if (!Notifications) return;
@@ -35,7 +35,7 @@ async function schedule(t: Task, soon: boolean): Promise<string | undefined> {
     const n = daysBetween(when, dl);
     const txt = n <= 0 ? 'hari ini' : n === 1 ? 'besok' : `${n} hari lagi`;
     return await Notifications.scheduleNotificationAsync({
-      content: { title: 'TaskMate Reminder', body: `${t.title} ${t.course} deadline ${txt}.` },
+      content: { title: 'TaskMate Reminder', body: `${t.title} ${t.course} deadline ${txt}.`, data: { owner: ownerTag, taskId: t.id } },
       trigger: { type: Notifications.SchedulableTriggerInputTypes.DATE, date: when, channelId: 'default' },
     });
   } catch {
@@ -46,33 +46,6 @@ const cancel = (id?: string) => {
   const N = getNotifications();
   return id && N ? N.cancelScheduledNotificationAsync(id).catch(() => {}) : Promise.resolve();
 };
-
-const PRIORITIES = ['LOW', 'MEDIUM', 'HIGH'];
-const STATUSES = ['Belum Mulai', 'Sedang Dikerjakan', 'Selesai'];
-const isoOrNull = (v: unknown) => (typeof v === 'string' && !isNaN(+new Date(v)) ? v : null);
-
-/** Bersihkan data dari penyimpanan: buang entri rusak, lengkapi field yang hilang. */
-function sanitize(raw: unknown): { tasks: Task[]; dropped: number } | null {
-  if (!Array.isArray(raw)) return null;
-  const tasks: Task[] = [];
-  const ids = new Set<string>();
-  for (const x of raw as any[]) {
-    if (!x || typeof x !== 'object' || typeof x.title !== 'string' || !x.title.trim()) continue;
-    let id = typeof x.id === 'string' && x.id ? x.id : `r${Math.random().toString(36).slice(2, 10)}`;
-    if (ids.has(id)) id = `${id}-${Math.random().toString(36).slice(2, 6)}`;
-    ids.add(id);
-    const status = STATUSES.includes(x.status) ? x.status : 'Belum Mulai';
-    const p = Number(x.progress);
-    const progress = status === 'Selesai' ? 100 : Math.min(100, Math.max(0, isNaN(p) ? 0 : Math.round(p)));
-    tasks.push({
-      id, title: x.title, course: typeof x.course === 'string' ? x.course : '', deadline: isoOrNull(x.deadline),
-      priority: PRIORITIES.includes(x.priority) ? x.priority : 'MEDIUM', status, progress,
-      notes: typeof x.notes === 'string' ? x.notes : '', createdAt: isoOrNull(x.createdAt) ?? new Date().toISOString(),
-      notifId: typeof x.notifId === 'string' ? x.notifId : undefined,
-    });
-  }
-  return { tasks, dropped: raw.length - tasks.length };
-}
 
 const mk = (i: number, title: string, course: string, days: number, priority: Priority, progress: number): Task => ({
   id: `seed${i}`, title, course, deadline: addDays(days).toISOString(), priority,
@@ -86,6 +59,7 @@ const seed = (): Task[] => [
 ];
 
 interface Store {
+  owner: Owner;
   tasks: Task[];
   loading: boolean;
   addTask: (d: NewTask) => Promise<boolean>;
@@ -98,89 +72,74 @@ interface Store {
 const Ctx = createContext<Store>(null as unknown as Store);
 export const useTasks = () => useContext(Ctx);
 
-export function TaskProvider({ children }: { children: React.ReactNode }) {
+export function TaskProvider({ children, owner = GUEST }: { children: React.ReactNode; owner?: Owner }) {
   const toast = useToast();
   const [tasks, setTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
-  const ref = useRef<Task[]>([]);
+  // Mesin penyimpanan (lihat taskEngine.ts): perubahan hanya tampil setelah tersimpan, antrean, isolasi pemilik.
+  const [engine] = useState(() =>
+    createTaskEngine(taskStorage, seed, {
+      onTasks: setTasks,
+      onLoading: setLoading,
+      onNotice: (message, kind) => toast.show(message, kind),
+    }),
+  );
+  const key = ownerId(owner);
 
-  /** Simpan ke penyimpanan lokal; beri tahu pengguna jika gagal. */
-  const commit = async (next: Task[]): Promise<boolean> => {
-    ref.current = next;
-    setTasks(next);
-    try {
-      await AsyncStorage.setItem(KEY, JSON.stringify(next));
-      return true;
-    } catch {
-      toast.show('Data tidak dapat disimpan di perangkat ini. Periksa ruang penyimpanan atau izin browser, lalu coba lagi.', 'error');
-      return false;
-    }
-  };
-
+  // Muat data milik pemilik aktif; ulangi setiap pemilik berganti (login/logout pada tahap berikutnya).
   useEffect(() => {
-    (async () => {
-      let raw: string | null = null;
-      try {
-        raw = await AsyncStorage.getItem(KEY);
-        let data: Task[];
-        if (raw == null) {
-          data = seed();
-          await AsyncStorage.setItem(KEY, JSON.stringify(data));
-        } else {
-          const clean = sanitize(JSON.parse(raw));
-          if (!clean) throw new Error('format');
-          data = clean.tasks;
-          if (clean.dropped > 0) toast.show(`${clean.dropped} data tugas yang rusak dilewati.`, 'info');
-        }
-        ref.current = data;
-        setTasks(data);
-      } catch {
-        // Data tidak terbaca: simpan salinan mentahnya agar tidak hilang, lalu tampilkan data contoh.
-        if (raw) AsyncStorage.setItem(`${KEY}.backup`, raw).catch(() => {});
-        const data = seed();
-        ref.current = data;
-        setTasks(data);
-        toast.show('Data tersimpan tidak dapat dibaca. Menampilkan data contoh; salinan data lama disimpan sebagai cadangan.', 'error');
-      }
-      setLoading(false);
-    })();
+    engine.setOwner(owner);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [key]);
 
-  const resched = async (id: string, oldNotif: string | undefined, soon: boolean) => {
-    await cancel(oldNotif);
-    const t = ref.current.find((x) => x.id === id);
-    if (!t) return;
-    const notifId = await schedule(t, soon);
-    if (notifId !== t.notifId) await commit(ref.current.map((x) => (x.id === id ? { ...x, notifId } : x)));
-  };
+  // Penjadwalan ulang pengingat (lihat reminders.ts): aman terhadap pergantian pemilik di tengah proses.
+  const [resched] = useState(() =>
+    createRescheduler(engine, {
+      cancel,
+      schedule: (t, soon) => schedule(t, soon, ownerId(engine.owner)),
+    }),
+  );
 
   const addTask: Store['addTask'] = async (d) => {
     const progress = d.status === 'Selesai' ? 100 : d.status === 'Sedang Dikerjakan' ? 25 : 0;
     const t: Task = { ...d, id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, createdAt: new Date().toISOString(), progress };
-    const ok = await commit([t, ...ref.current]);
+    const ok = await engine.mutate((cur) => [t, ...cur]);
     if (ok) { toast.show(`Tugas "${t.title}" berhasil ditambahkan.`); resched(t.id, undefined, true); }
     return ok;
   };
 
   const updateTask: Store['updateTask'] = async (id, patch) => {
-    const old = ref.current.find((t) => t.id === id);
-    if (!old) return false;
-    const m: Task = { ...old, ...patch };
-    if (patch.status) {
-      m.progress = patch.status === 'Selesai' ? 100 : patch.status === 'Belum Mulai' ? 0 : old.progress >= 100 ? 50 : old.progress || 25;
+    const box: { old?: Task; upd?: Task } = {};
+    const ok = await engine.mutate((cur) => {
+      const old = cur.find((t) => t.id === id);
+      if (!old) return null;
+      const m: Task = { ...old, ...patch };
+      if (patch.status) {
+        m.progress = patch.status === 'Selesai' ? 100 : patch.status === 'Belum Mulai' ? 0 : old.progress >= 100 ? 50 : old.progress || 25;
+      }
+      box.old = old;
+      box.upd = m;
+      return cur.map((t) => (t.id === id ? m : t));
+    });
+    const { old, upd } = box;
+    if (ok && old && upd) {
+      toast.show(`Perubahan pada "${upd.title}" berhasil disimpan.`);
+      resched(id, old.notifId, patch.deadline !== undefined && patch.deadline !== old.deadline);
     }
-    const ok = await commit(ref.current.map((t) => (t.id === id ? m : t)));
-    if (ok) { toast.show(`Perubahan pada "${m.title}" berhasil disimpan.`); resched(id, old.notifId, patch.deadline !== undefined && patch.deadline !== old.deadline); }
     return ok;
   };
 
   const setProgress: Store['setProgress'] = async (id, p) => {
-    const old = ref.current.find((t) => t.id === id);
-    if (!old) return false;
+    const box: { old?: Task } = {};
     const status = p >= 100 ? 'Selesai' : p <= 0 ? 'Belum Mulai' : 'Sedang Dikerjakan';
-    const ok = await commit(ref.current.map((t) => (t.id === id ? { ...t, progress: p, status } : t)));
-    if (ok) {
+    const ok = await engine.mutate((cur) => {
+      const old = cur.find((t) => t.id === id);
+      if (!old) return null;
+      box.old = old;
+      return cur.map((t) => (t.id === id ? { ...t, progress: p, status } : t));
+    });
+    const old = box.old;
+    if (ok && old) {
       toast.show(p >= 100 ? `Tugas "${old.title}" ditandai selesai.` : `Progress "${old.title}" diperbarui menjadi ${p}%.`);
       if ((old.status === 'Selesai') !== (status === 'Selesai')) resched(id, old.notifId, false);
     }
@@ -188,19 +147,26 @@ export function TaskProvider({ children }: { children: React.ReactNode }) {
   };
 
   const store: Store = {
-    tasks, loading, addTask, updateTask, setProgress,
+    owner, tasks, loading, addTask, updateTask, setProgress,
     markDone: (id) => setProgress(id, 100),
     deleteTask: async (id) => {
-      const old = ref.current.find((t) => t.id === id);
-      cancel(old?.notifId);
-      const ok = await commit(ref.current.filter((t) => t.id !== id));
-      if (ok && old) toast.show(`Tugas "${old.title}" telah dihapus.`);
+      const box: { old?: Task } = {};
+      const ok = await engine.mutate((cur) => {
+        const old = cur.find((t) => t.id === id);
+        if (!old) return null;
+        box.old = old;
+        return cur.filter((t) => t.id !== id);
+      });
+      if (ok && box.old) { cancel(box.old.notifId); toast.show(`Tugas "${box.old.title}" telah dihapus.`); }
       return ok;
     },
     resetDemo: async () => {
-      getNotifications()?.cancelAllScheduledNotificationsAsync().catch(() => {});
-      const ok = await commit(seed());
-      if (ok) toast.show('Data contoh berhasil dipulihkan.');
+      if (engine.owner.kind !== 'guest') return false; // data contoh hanya untuk mode Guest
+      const ok = await engine.mutate(() => seed());
+      if (ok) {
+        getNotifications()?.cancelAllScheduledNotificationsAsync().catch(() => {});
+        toast.show('Data contoh berhasil dipulihkan.');
+      }
       return ok;
     },
   };
